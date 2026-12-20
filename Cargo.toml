@@ -1,0 +1,15 @@
+[package]
+name = "f2v"
+version = "0.1.0"
+edition = "2021"
+description = "Store a file inside a video as a grid of 16x16 colored tiles, for YouTube."
+
+[dependencies]
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+crc32fast = "1"
+reed-solomon = "0.2.1"
+sha2 = "0.10"
+
+[profile.release]
+opt-level = 3
