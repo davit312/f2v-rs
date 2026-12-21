@@ -111,13 +111,19 @@ Takeaways:
 The following measurements were taken with the original 16x16 / 16-color build.
 
 The encoder pipes raw RGB frames to ffmpeg, so only the ffmpeg codec arguments
-change between `x264`, `vp9`, and `av1`. Measured on a 1 MiB random file
-(324 frames, 10.8 s, ECC `high`):
+change between `x264`, `vp9`, and `av1`. The measurements below are from a 1 MiB
+random file (324 frames, 10.8 s, ECC `high`).
 
-| Source codec | Achieved bitrate | Source file | Encode time | 1 GiB input source |
+**The last column is an extrapolation table for a 1 GiB input file, not a
+measurement for small files.** It scales the 1 MiB test results by 1024x (about
+3.06 h of video) to estimate the source video size needed for 1 GiB of input.
+Real sizes vary with data compressibility and codec overhead; values in that
+column are decimal GB.
+
+| Source codec | Achieved bitrate (1 MiB test) | Source file (1 MiB test) | Encode time (1 MiB test) | Extrapolated source for 1 GiB input |
 |---|---:|---:|---:|---:|
-| x264 CRF 14 | 27.2 Mbps | 35.0 MiB | 11 s | ~37.5 GB |
-| **VP9 3M (default)** | 2.78 Mbps | 3.6 MiB | 20 s | **~3.7 GB** |
+| x264 CRF 14 | 27.2 Mbps | 35.0 MiB | 11 s | ~37.6 GB |
+| **VP9 3M (default)** | 2.78 Mbps | 3.6 MiB | 20 s | **~3.9 GB** |
 | AV1 3M | 3.67 Mbps | 4.7 MiB | 17 s | ~5.1 GB |
 
 (1 GiB at ECC `high` is ~3.06 h of video.) Source files themselves decode
