@@ -1,5 +1,5 @@
-//! On-wire format: 4-bit symbols, YTF2 metadata header, frame framing and the
-//! Reed-Solomon wrapper.
+//! On-wire format: 2- or 4-bit symbols, YTF2 metadata header, frame framing
+//! and the Reed-Solomon wrapper.
 //!
 //! Bitstream conventions match the Python version: bytes are packed MSB-first,
 //! and all multi-byte integers are big-endian.
@@ -9,42 +9,51 @@ use std::collections::HashMap;
 use anyhow::{anyhow, bail, Result};
 use reed_solomon::{Decoder, Encoder};
 
-use crate::layout::Layout;
+use crate::layout::{Layout, TileMode};
 
 pub const META_MAGIC: &[u8; 4] = b"YTF2";
 /// 4 (magic) + 8 (size) + 32 (sha256) + 2 (name length) = 46 bytes.
 pub const META_FIXED_LEN: usize = 46;
 
 // ---------------------------------------------------------------------------
-// Bytes <-> 4-bit color symbols
+// Bytes <-> color symbols
 // ---------------------------------------------------------------------------
 //
-// With 4 bits per cell, the bit-level Python implementation collapses to
-// nibbles: cell 2j is the high nibble of coded byte j, cell 2j+1 is the low
-// nibble.  (If `cells` is odd the final symbol has no partner and is ignored.)
+// Symbols pack MSB-first into coded bytes: 2 symbols of 4 bits per byte in
+// 16x16 mode, or 4 symbols of 2 bits per byte in 8x8 mode.  Missing trailing
+// symbols pad with zero.
 
-/// Expand coded bytes into one palette index (0..=15) per cell.
-pub fn bytes_to_symbols(coded: &[u8], cells: usize) -> Vec<u8> {
+/// Expand coded bytes into one palette index per cell.
+pub fn bytes_to_symbols(coded: &[u8], cells: usize, mode: TileMode) -> Vec<u8> {
+    let bits = mode.bits();
+    let per_byte = 8 / bits;
+    let mask = (1u8 << bits) - 1;
     assert!(
-        coded.len() <= cells / 2,
+        coded.len() <= (cells * bits).div_ceil(8),
         "internal error: coded frame too large"
     );
     let mut symbols = Vec::with_capacity(cells);
     for i in 0..cells {
-        let byte = coded.get(i / 2).copied().unwrap_or(0);
-        let sym = if i % 2 == 0 { byte >> 4 } else { byte & 0x0f };
-        symbols.push(sym);
+        let byte = coded.get(i / per_byte).copied().unwrap_or(0);
+        let shift = 8 - bits * (i % per_byte + 1);
+        symbols.push((byte >> shift) & mask);
     }
     symbols
 }
 
-/// Pack two 4-bit symbols per byte, producing exactly `f` bytes.
-pub fn symbols_to_bytes(symbols: &[u8], f: usize) -> Vec<u8> {
+/// Pack symbols into coded bytes, producing exactly `f` bytes.
+pub fn symbols_to_bytes(symbols: &[u8], f: usize, mode: TileMode) -> Vec<u8> {
+    let bits = mode.bits();
+    let per_byte = 8 / bits;
+    let mask = (1u8 << bits) - 1;
     let mut out = vec![0u8; f];
     for (j, byte) in out.iter_mut().enumerate() {
-        let hi = symbols.get(2 * j).copied().unwrap_or(0) & 0x0f;
-        let lo = symbols.get(2 * j + 1).copied().unwrap_or(0) & 0x0f;
-        *byte = (hi << 4) | lo;
+        let mut value = 0u8;
+        for k in 0..per_byte {
+            let sym = symbols.get(j * per_byte + k).copied().unwrap_or(0) & mask;
+            value = (value << bits) | sym;
+        }
+        *byte = value;
     }
     out
 }
@@ -187,18 +196,45 @@ mod tests {
     #[test]
     fn nibble_packing_roundtrip() {
         assert_eq!(
-            bytes_to_symbols(&[0x48, 0x69], 4),
-            vec![4, 8, 6, 9],
-            "'Hi' -> hex digits 4,8,6,9"
+            bytes_to_symbols(&[0x48, 0x69], 4, TileMode::Standard),
+            vec![4, 8, 6, 9]
         );
-        assert_eq!(symbols_to_bytes(&[4, 8, 6, 9], 2), vec![0x48, 0x69]);
+        assert_eq!(
+            symbols_to_bytes(&[4, 8, 6, 9], 2, TileMode::Standard),
+            vec![0x48, 0x69]
+        );
     }
 
     #[test]
-    fn nibble_packing_pads_odd_cells() {
-        // 3 cells need 1.5 bytes; only the first byte is coded.
-        assert_eq!(bytes_to_symbols(&[0xab], 3), vec![0xa, 0xb, 0x0]);
-        assert_eq!(symbols_to_bytes(&[0xa, 0xb, 0xf], 1), vec![0xab]);
+    fn quaternary_packing_roundtrip() {
+        assert_eq!(
+            bytes_to_symbols(&[0b00_01_10_11], 4, TileMode::Dense),
+            vec![0, 1, 2, 3]
+        );
+        assert_eq!(
+            symbols_to_bytes(&[0, 1, 2, 3], 1, TileMode::Dense),
+            vec![0b00_01_10_11]
+        );
+    }
+
+    #[test]
+    fn packing_pads_partial_bytes() {
+        assert_eq!(
+            bytes_to_symbols(&[0xab], 3, TileMode::Standard),
+            vec![0xa, 0xb, 0]
+        );
+        assert_eq!(
+            symbols_to_bytes(&[0xa, 0xb, 0xf], 1, TileMode::Standard),
+            vec![0xab]
+        );
+        assert_eq!(
+            bytes_to_symbols(&[0b11_10_01_00], 3, TileMode::Dense),
+            vec![3, 2, 1]
+        );
+        assert_eq!(
+            symbols_to_bytes(&[3, 2, 1], 1, TileMode::Dense),
+            vec![0b11_10_01_00]
+        );
     }
 
     #[test]

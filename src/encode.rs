@@ -12,8 +12,8 @@ use reed_solomon::Encoder;
 use sha2::{Digest, Sha256};
 
 use crate::frame;
-use crate::layout::{make_layout, Ecc, Layout, DEFAULT_FPS, DEFAULT_H, DEFAULT_W};
-use crate::palette::PALETTE;
+use crate::layout::{make_layout, Ecc, Layout, TileMode, DEFAULT_FPS, DEFAULT_H, DEFAULT_W};
+use crate::palette::palette;
 use crate::{ffmpeg, human};
 
 #[derive(clap::ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
@@ -54,6 +54,9 @@ pub struct Args {
     /// Reed-Solomon strength
     #[arg(long, value_enum, default_value_t = Ecc::High)]
     pub ecc: Ecc,
+    /// Tile layout and palette: 16x16 (16 colors, default) or 8x8 (4 colors)
+    #[arg(long, value_enum, default_value_t = TileMode::Standard)]
+    pub mode: TileMode,
     /// Video codec for the source file
     #[arg(long, value_enum, default_value_t = Codec::Vp9)]
     pub codec: Codec,
@@ -83,7 +86,7 @@ pub fn run(args: Args) -> Result<()> {
         bail!("width and height must be even");
     }
 
-    let lay = make_layout(args.width, args.height, args.ecc)?;
+    let lay = make_layout(args.width, args.height, args.ecc, args.mode)?;
     if lay.p < 64 {
         bail!("resolution too small");
     }
@@ -102,8 +105,13 @@ pub fn run(args: Args) -> Result<()> {
     let frames = total_stream.div_ceil(lay.p as u64).max(1);
 
     eprintln!(
-        "grid:    {} x {} tiles of {}px ({} colors/frame, 4 bits each)",
-        lay.cols, lay.rows, lay.cell, lay.cells
+        "grid:    {} x {} tiles of {}px ({} cells/frame, {} bits each, mode={})",
+        lay.cols,
+        lay.rows,
+        lay.cell,
+        lay.cells,
+        lay.mode.bits(),
+        lay.mode.name()
     );
     eprintln!(
         "payload: {} bytes/frame = {:.2} KiB/s at {} fps, ecc={}",
@@ -231,7 +239,7 @@ fn write_frames<W: Write>(
         let chunk: Vec<u8> = pending.drain(..lay.p).collect();
 
         let coded = frame::encode_frame_data(idx as u32, &chunk, lay, encoders)?;
-        let logical = frame::bytes_to_symbols(&coded, lay.cells);
+        let logical = frame::bytes_to_symbols(&coded, lay.cells, lay.mode);
         render_frame(&logical, lay, &mut frame_buf);
 
         if let Err(err) = stdin.write_all(&frame_buf) {
@@ -263,12 +271,13 @@ fn render_frame(symbols: &[u8], lay: &Layout, frame: &mut [u8]) {
     debug_assert_eq!(symbols.len(), lay.cells);
     frame.fill(0);
     let row_bytes = lay.width * 3;
+    let palette = palette(lay.mode);
 
     for (logical_i, &sym) in symbols.iter().enumerate() {
         let phys = lay.idx[logical_i];
         let pr = phys / lay.cols;
         let pc = phys % lay.cols;
-        let color = PALETTE[sym as usize];
+        let color = palette[sym as usize];
 
         let y0 = pr * lay.cell;
         let x0 = pc * lay.cell;
@@ -331,13 +340,15 @@ fn encoder_command(out: &Path, lay: &Layout, fps: u32, args: &Args) -> Command {
                 &args.bitrate,
                 "-deadline",
                 "good",
-                "-cpu-used",
-                "4",
-                "-row-mt",
-                "1",
-                "-g",
-                &gop,
             ]);
+            // The dense 8x8 grid needs the slower screen-content mode to keep
+            // its bitrate down; the standard 16x16 mode keeps the fast preset.
+            if lay.mode == TileMode::Dense {
+                cmd.args(["-cpu-used", "0", "-tune-content", "screen"]);
+            } else {
+                cmd.args(["-cpu-used", "4"]);
+            }
+            cmd.args(["-row-mt", "1", "-g", &gop]);
         }
         Codec::Av1 => {
             cmd.args([

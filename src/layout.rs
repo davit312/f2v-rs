@@ -1,13 +1,62 @@
-//! Frame layout derived deterministically from video size + ECC name.
+//! Frame layout derived deterministically from video size, tile mode and ECC.
 
 use anyhow::{bail, Result};
 use clap::ValueEnum;
 
-use crate::palette::CELL;
-
 pub const DEFAULT_W: usize = 1920;
 pub const DEFAULT_H: usize = 1080;
 pub const DEFAULT_FPS: u32 = 30;
+
+/// Tile size and color alphabet.
+///
+/// The 16x16 mode is the original layout (16 colors = 4 bits/tile).  The 8x8
+/// mode uses 4 colors = 2 bits/tile and carries twice the payload per frame.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, ValueEnum)]
+pub enum TileMode {
+    /// 16x16 pixels, 16 colors, 4 bits per tile (default)
+    #[value(name = "16x16")]
+    Standard,
+    /// 8x8 pixels, 4 colors, 2 bits per tile
+    #[value(name = "8x8")]
+    Dense,
+}
+
+impl TileMode {
+    pub fn cell(self) -> usize {
+        match self {
+            TileMode::Standard => 16,
+            TileMode::Dense => 8,
+        }
+    }
+
+    pub fn bits(self) -> usize {
+        match self {
+            TileMode::Standard => 4,
+            TileMode::Dense => 2,
+        }
+    }
+
+    pub fn colors(self) -> usize {
+        match self {
+            TileMode::Standard => 16,
+            TileMode::Dense => 4,
+        }
+    }
+
+    pub fn sample_half(self) -> usize {
+        match self {
+            TileMode::Standard => 4,
+            TileMode::Dense => 3,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            TileMode::Standard => "16x16",
+            TileMode::Dense => "8x8",
+        }
+    }
+}
 
 /// Error-correction strength.  The fraction is how much of each Reed-Solomon
 /// block is parity, rounded down to an even number of symbols.
@@ -40,11 +89,12 @@ impl Ecc {
 }
 
 /// Everything about how bytes are placed in one frame.  Both encoder and
-/// decoder derive this from (width, height, ecc) only.
+/// decoder derive this from (width, height, tile mode, ecc) only.
 #[derive(Debug, Clone)]
 pub struct Layout {
     pub width: usize,
     pub height: usize,
+    pub mode: TileMode,
     pub cell: usize,
     pub cols: usize,
     pub rows: usize,
@@ -87,15 +137,15 @@ fn stride_for(m: usize) -> usize {
     s
 }
 
-pub fn make_layout(width: usize, height: usize, ecc: Ecc) -> Result<Layout> {
-    let cols = width / CELL;
-    let rows = height / CELL;
+pub fn make_layout(width: usize, height: usize, ecc: Ecc, mode: TileMode) -> Result<Layout> {
+    let cell = mode.cell();
+    let cols = width / cell;
+    let rows = height / cell;
     if cols < 1 || rows < 1 {
-        bail!("video {width}x{height} is too small for {CELL}x{CELL} tiles");
+        bail!("video {width}x{height} is too small for {cell}x{cell} tiles");
     }
     let cells = cols * rows;
-    // 4 bits per color tile.
-    let f = (cells * 4) / 8;
+    let f = (cells * mode.bits()) / 8;
     if f < 48 {
         bail!("video is too small");
     }
@@ -122,7 +172,8 @@ pub fn make_layout(width: usize, height: usize, ecc: Ecc) -> Result<Layout> {
     Ok(Layout {
         width,
         height,
-        cell: CELL,
+        mode,
+        cell,
         cols,
         rows,
         cells,
@@ -141,25 +192,27 @@ mod tests {
     use super::*;
 
     #[test]
-    fn layout_1080p_all_ecc() {
+    fn layout_1080p_standard_all_ecc() {
+        // 4020 coded bytes split into 16 blocks: 4 of 252 bytes, 12 of 251.
         let cases = [
-            (Ecc::Low, 24, 228, 3636, 3628),
-            (Ecc::Medium, 36, 216, 3444, 3436),
-            (Ecc::High, 48, 204, 3252, 3244),
-            (Ecc::Ultra, 72, 180, 2868, 2860),
+            (Ecc::Low, 24, 228, 227, 3636, 3628),
+            (Ecc::Medium, 36, 216, 215, 3444, 3436),
+            (Ecc::High, 48, 204, 203, 3252, 3244),
+            (Ecc::Ultra, 72, 180, 179, 2868, 2860),
         ];
-        for (ecc, nsym, k, total_k, p) in cases {
-            let l = make_layout(1920, 1080, ecc).unwrap();
+        for (ecc, nsym, k0, k1, total_k, p) in cases {
+            let l = make_layout(1920, 1080, ecc, TileMode::Standard).unwrap();
+            assert_eq!(l.mode, TileMode::Standard);
             assert_eq!((l.cols, l.rows, l.cells), (120, 67, 8040));
             assert_eq!((l.cell, l.f), (16, 4020));
             assert_eq!(l.sizes.len(), 16);
             assert_eq!(l.sizes.iter().sum::<usize>(), 4020);
-            assert_eq!(l.sizes[0], 252);
-            assert_eq!(*l.sizes.last().unwrap(), 251);
+            assert_eq!(&l.sizes[..4], &[252; 4]);
+            assert_eq!(&l.sizes[4..], &[251; 12]);
             assert!(l.sizes.iter().all(|&n| n <= 255));
             assert!(l.nsyms.iter().all(|&ns| ns == nsym));
-            assert_eq!(l.ks[0], k);
-            assert_eq!(*l.ks.last().unwrap(), k - 1);
+            assert_eq!(l.ks[0], k0);
+            assert_eq!(*l.ks.last().unwrap(), k1);
             assert_eq!((l.k, l.p), (total_k, p));
             assert_eq!(l.idx.len(), 8040);
             assert_eq!(l.idx[0], 0);
@@ -167,8 +220,41 @@ mod tests {
     }
 
     #[test]
+    fn layout_1080p_dense_all_ecc() {
+        // 8100 coded bytes split into 32 blocks: 4 of 254 bytes, 28 of 253.
+        let cases = [
+            (Ecc::Low, 24, 230, 229, 7332, 7324),
+            (Ecc::Medium, 36, 218, 217, 6948, 6940),
+            (Ecc::High, 48, 206, 205, 6564, 6556),
+            (Ecc::Ultra, 74, 180, 181, 5788, 5780),
+        ];
+        for (ecc, nsym, k0, k1, total_k, p) in cases {
+            let l = make_layout(1920, 1080, ecc, TileMode::Dense).unwrap();
+            assert_eq!(l.mode, TileMode::Dense);
+            assert_eq!((l.cols, l.rows, l.cells), (240, 135, 32400));
+            assert_eq!((l.cell, l.f), (8, 8100));
+            assert_eq!(l.sizes.len(), 32);
+            assert_eq!(l.sizes.iter().sum::<usize>(), 8100);
+            assert_eq!(&l.sizes[..4], &[254; 4]);
+            assert_eq!(&l.sizes[4..], &[253; 28]);
+            assert!(l.sizes.iter().all(|&n| n <= 255));
+            if ecc == Ecc::Ultra {
+                assert_eq!(&l.nsyms[..4], &[74; 4]);
+                assert_eq!(&l.nsyms[4..], &[72; 28]);
+            } else {
+                assert!(l.nsyms.iter().all(|&ns| ns == nsym));
+            }
+            assert_eq!(l.ks[0], k0);
+            assert_eq!(*l.ks.last().unwrap(), k1);
+            assert_eq!((l.k, l.p), (total_k, p));
+            assert_eq!(l.idx.len(), 32400);
+            assert_eq!((l.idx[0], l.idx[1], l.idx[2]), (0, 20027, 7654));
+        }
+    }
+
+    #[test]
     fn layout_1080p_permutation() {
-        let l = make_layout(1920, 1080, Ecc::High).unwrap();
+        let l = make_layout(1920, 1080, Ecc::High, TileMode::Standard).unwrap();
         assert_eq!((l.idx[1], l.idx[2]), (4969, 1898));
         // The permutation must visit every cell exactly once.
         let mut seen = vec![false; l.cells];
@@ -181,7 +267,7 @@ mod tests {
 
     #[test]
     fn layout_720p_high() {
-        let l = make_layout(1280, 720, Ecc::High).unwrap();
+        let l = make_layout(1280, 720, Ecc::High, TileMode::Standard).unwrap();
         assert_eq!((l.cols, l.rows, l.cells), (80, 45, 3600));
         assert_eq!(l.f, 1800);
         assert_eq!(l.sizes, vec![225; 8]);
@@ -193,7 +279,9 @@ mod tests {
 
     #[test]
     fn too_small_video_is_rejected() {
-        assert!(make_layout(16, 16, Ecc::High).is_err());
-        assert!(make_layout(64, 16, Ecc::High).is_err());
+        for mode in [TileMode::Standard, TileMode::Dense] {
+            assert!(make_layout(16, 16, Ecc::High, mode).is_err());
+            assert!(make_layout(64, 16, Ecc::High, mode).is_err());
+        }
     }
 }

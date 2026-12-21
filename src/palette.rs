@@ -1,25 +1,10 @@
-//! 16-color palette, tile geometry, pixel sampling and symbol classification.
+//! Color palettes, pixel sampling and symbol classification.
 
-use crate::layout::Layout;
+use crate::layout::{Layout, TileMode};
 
-/// Tile size in pixels.
-///
-/// 16 aligns with H.264 macroblocks and their 16x16 transform blocks.  At
-/// 1920x1080 the grid is 120 x 67 tiles with an 8 px strip left black at the
-/// bottom; at 1280x720 it is 80 x 45 with no margin at all.
-pub const CELL: usize = 16;
-
-/// Half the side of the square box we average at the centre of each tile.
-/// With CELL = 16 this samples the central 8x8 pixels, staying clear of the
-/// tile borders where lossy compression rings and bleeds between colors.
-pub const SAMPLE_HALF: usize = 4;
-
-/// 16 colors: the 8 RGB-cube corners plus 8 points between them on the RGB
-/// color wheel.  Minimum pairwise RGB distance is ~127, so lossy compression
-/// and 4:2:0 chroma subsampling leave the tile centers easy to classify.
-///
-/// The index into this table is the base-16 symbol stored by the tile.
-pub const PALETTE: [[u8; 3]; 16] = [
+/// 16 colors for the 16x16 / 4-bit mode: the 8 RGB-cube corners plus 8 points
+/// on the RGB color wheel.  Minimum pairwise RGB distance is ~127.
+pub const PALETTE16: [[u8; 3]; 16] = [
     [0, 0, 0],       // 0  black
     [255, 255, 255], // 1  white
     [255, 0, 0],     // 2  red
@@ -38,17 +23,38 @@ pub const PALETTE: [[u8; 3]; 16] = [
     [255, 0, 128],   // 15 rose
 ];
 
-/// Float copy of the palette, used by the classifier and k-means fallback.
-pub fn palette_f32() -> [[f32; 3]; 16] {
-    PALETTE.map(|p| [p[0] as f32, p[1] as f32, p[2] as f32])
+/// 4 colors for the 8x8 / 2-bit mode: black, white, red, green.
+/// Minimum pairwise RGB distance is 255.
+pub const PALETTE4: [[u8; 3]; 4] = [
+    [0, 0, 0],       // 0 black
+    [255, 255, 255], // 1 white
+    [255, 0, 0],     // 2 red
+    [0, 255, 0],     // 3 green
+];
+
+/// Palette for the selected tile mode.
+pub fn palette(mode: TileMode) -> &'static [[u8; 3]] {
+    match mode {
+        TileMode::Standard => &PALETTE16,
+        TileMode::Dense => &PALETTE4,
+    }
 }
 
-/// Average the central `2*SAMPLE_HALF` x `2*SAMPLE_HALF` pixels of every tile
+/// Float copy of a palette, used by the classifier and k-means fallback.
+pub fn palette_f32(mode: TileMode) -> Vec<[f32; 3]> {
+    palette(mode)
+        .iter()
+        .map(|p| [p[0] as f32, p[1] as f32, p[2] as f32])
+        .collect()
+}
+
+/// Average the central `2*sample_half` x `2*sample_half` pixels of every tile
 /// in a raw RGB24 frame.  Returns one RGB triple per cell, in row-major order.
 pub fn sample_cell_colors(frame: &[u8], width: usize, lay: &Layout) -> Vec<[f32; 3]> {
     let cell = lay.cell;
-    let lo = cell / 2 - SAMPLE_HALF;
-    let hi = cell / 2 + SAMPLE_HALF;
+    let sample_half = lay.mode.sample_half();
+    let lo = cell / 2 - sample_half;
+    let hi = cell / 2 + sample_half;
     let box_side = hi - lo;
     let row_stride = width * 3;
     let mut out = Vec::with_capacity(lay.cells);
@@ -78,7 +84,7 @@ pub fn sample_cell_colors(frame: &[u8], width: usize, lay: &Layout) -> Vec<[f32;
 
 /// Index of the nearest center by squared RGB distance.  Ties keep the lowest
 /// index, matching numpy's `argmin` in the Python version.
-pub fn nearest(color: &[f32; 3], centers: &[[f32; 3]; 16]) -> usize {
+pub fn nearest(color: &[f32; 3], centers: &[[f32; 3]]) -> usize {
     let mut best = 0usize;
     let mut best_dist = f32::INFINITY;
     for (k, c) in centers.iter().enumerate() {
@@ -95,9 +101,8 @@ pub fn nearest(color: &[f32; 3], centers: &[[f32; 3]; 16]) -> usize {
 }
 
 /// Classify every cell against the nominal palette.
-pub fn classify_nominal(colors: &[[f32; 3]]) -> Vec<u8> {
-    let palette = palette_f32();
-    colors.iter().map(|c| nearest(c, &palette) as u8).collect()
+pub fn classify_nominal(colors: &[[f32; 3]], palette: &[[f32; 3]]) -> Vec<u8> {
+    colors.iter().map(|c| nearest(c, palette) as u8).collect()
 }
 
 /// Fallback: run k-means on this frame's tile colors, starting from the
@@ -105,9 +110,9 @@ pub fn classify_nominal(colors: &[[f32; 3]]) -> Vec<u8> {
 ///
 /// Returns `None` if two centers collapse onto the same palette color, which
 /// means the grouping is not trustworthy.
-pub fn classify_adaptive(colors: &[[f32; 3]]) -> Option<Vec<u8>> {
-    let palette = palette_f32();
-    let mut centers = palette;
+pub fn classify_adaptive(colors: &[[f32; 3]], palette: &[[f32; 3]]) -> Option<Vec<u8>> {
+    let n = palette.len();
+    let mut centers = palette.to_vec();
     let mut labels = vec![0u8; colors.len()];
 
     for _ in 0..10 {
@@ -115,8 +120,8 @@ pub fn classify_adaptive(colors: &[[f32; 3]]) -> Option<Vec<u8>> {
             labels[i] = nearest(c, &centers) as u8;
         }
 
-        let mut sums = [[0f32; 3]; 16];
-        let mut counts = [0usize; 16];
+        let mut sums = vec![[0f32; 3]; n];
+        let mut counts = vec![0usize; n];
         for (i, &label) in labels.iter().enumerate() {
             let k = label as usize;
             counts[k] += 1;
@@ -125,8 +130,8 @@ pub fn classify_adaptive(colors: &[[f32; 3]]) -> Option<Vec<u8>> {
             }
         }
 
-        let mut new_centers = centers;
-        for k in 0..16 {
+        let mut new_centers = centers.clone();
+        for k in 0..n {
             if counts[k] > 0 {
                 for ch in 0..3 {
                     new_centers[k][ch] = sums[k][ch] / counts[k] as f32;
@@ -135,7 +140,7 @@ pub fn classify_adaptive(colors: &[[f32; 3]]) -> Option<Vec<u8>> {
         }
 
         // numpy.allclose(new, centers, atol=0.02) with its default rtol=1e-5.
-        let converged = (0..16).all(|k| {
+        let converged = (0..n).all(|k| {
             (0..3).all(|ch| {
                 let diff = (new_centers[k][ch] - centers[k][ch]).abs();
                 diff <= 0.02 + 1e-5 * centers[k][ch].abs()
@@ -147,14 +152,14 @@ pub fn classify_adaptive(colors: &[[f32; 3]]) -> Option<Vec<u8>> {
         }
     }
 
-    let mut mapping = [0u8; 16];
+    let mut mapping = vec![0u8; n];
     let mut seen = 0u32;
-    for k in 0..16 {
-        let m = nearest(&centers[k], &palette);
+    for k in 0..n {
+        let m = nearest(&centers[k], palette);
         mapping[k] = m as u8;
         seen |= 1u32 << m;
     }
-    if seen.count_ones() < 16 {
+    if (seen.count_ones() as usize) < n {
         return None;
     }
     Some(labels.iter().map(|&l| mapping[l as usize]).collect())
@@ -166,20 +171,28 @@ mod tests {
 
     #[test]
     fn nominal_classification_is_identity() {
-        let colors = palette_f32();
-        assert_eq!(classify_nominal(&colors), (0..16).collect::<Vec<u8>>());
+        for mode in [TileMode::Standard, TileMode::Dense] {
+            let palette = palette_f32(mode);
+            assert_eq!(
+                classify_nominal(&palette, &palette),
+                (0..palette.len() as u8).collect::<Vec<u8>>()
+            );
+        }
     }
 
     #[test]
     fn adaptive_classification_recovers_shifted_colors() {
-        // Simulate a global color shift (e.g. a range/color-matrix mismatch).
-        let shifted: Vec<[f32; 3]> = palette_f32()
-            .iter()
-            .map(|c| [c[0] * 0.85 + 5.0, c[1] * 0.85 + 5.0, c[2] * 0.85 + 5.0])
-            .collect();
-        assert_eq!(
-            classify_adaptive(&shifted).unwrap(),
-            (0..16).collect::<Vec<u8>>()
-        );
+        for mode in [TileMode::Standard, TileMode::Dense] {
+            // Simulate a global color shift (e.g. a range/color-matrix mismatch).
+            let palette = palette_f32(mode);
+            let shifted: Vec<[f32; 3]> = palette
+                .iter()
+                .map(|c| [c[0] * 0.85 + 5.0, c[1] * 0.85 + 5.0, c[2] * 0.85 + 5.0])
+                .collect();
+            assert_eq!(
+                classify_adaptive(&shifted, &palette).unwrap(),
+                (0..palette.len() as u8).collect::<Vec<u8>>()
+            );
+        }
     }
 }

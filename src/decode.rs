@@ -11,8 +11,8 @@ use reed_solomon::Decoder;
 use sha2::{Digest, Sha256};
 
 use crate::frame::{self, Meta};
-use crate::layout::{make_layout, Ecc, Layout};
-use crate::palette::{classify_adaptive, classify_nominal, sample_cell_colors};
+use crate::layout::{make_layout, Ecc, Layout, TileMode};
+use crate::palette::{classify_adaptive, classify_nominal, palette_f32, sample_cell_colors};
 use crate::{ffmpeg, human};
 
 /// Order in which auto-detection tries ECC levels.
@@ -27,6 +27,9 @@ pub struct Args {
     /// Force an ECC level (default: auto-detect)
     #[arg(long, value_enum)]
     pub ecc: Option<Ecc>,
+    /// Force a tile layout (default: auto-detect 16x16 or 8x8)
+    #[arg(long, value_enum)]
+    pub mode: Option<TileMode>,
     /// Overwrite the output file if it exists
     #[arg(short, long)]
     pub force: bool,
@@ -46,9 +49,24 @@ pub fn run(args: Args) -> Result<()> {
         Some(ecc) => vec![ecc],
         None => AUTO_ECC.to_vec(),
     };
-    let mut choices = Vec::with_capacity(eccs.len());
-    for ecc in eccs {
-        choices.push(Choice::new(width, height, ecc)?);
+    let modes: Vec<TileMode> = match args.mode {
+        Some(mode) => vec![mode],
+        None => vec![TileMode::Standard, TileMode::Dense],
+    };
+    let mut choices = Vec::with_capacity(eccs.len() * modes.len());
+    let mut first_err = None;
+    for mode in modes {
+        for &ecc in &eccs {
+            match Choice::new(width, height, ecc, mode) {
+                Ok(choice) => choices.push(choice),
+                Err(err) => {
+                    first_err.get_or_insert(err);
+                }
+            }
+        }
+    }
+    if choices.is_empty() {
+        return Err(first_err.unwrap_or_else(|| anyhow!("no valid layout for this video")));
     }
     eprintln!("video:   {}x{}", width, height);
 
@@ -111,8 +129,8 @@ struct Choice {
 }
 
 impl Choice {
-    fn new(width: usize, height: usize, ecc: Ecc) -> Result<Self> {
-        let lay = make_layout(width, height, ecc)?;
+    fn new(width: usize, height: usize, ecc: Ecc, mode: TileMode) -> Result<Self> {
+        let lay = make_layout(width, height, ecc, mode)?;
         let mut decoders = HashMap::new();
         for &ns in &lay.nsyms {
             decoders.entry(ns).or_insert_with(|| Decoder::new(ns));
@@ -130,7 +148,7 @@ impl Choice {
         for (i, &phys) in self.lay.idx.iter().enumerate() {
             logical[i] = symbols_phys[phys];
         }
-        let coded = frame::symbols_to_bytes(&logical, self.lay.f);
+        let coded = frame::symbols_to_bytes(&logical, self.lay.f, self.lay.mode);
         let data = frame::decode_blocks(&coded, &self.lay, &self.decoders)?;
         if data.len() != self.lay.k {
             return None;
@@ -149,18 +167,28 @@ impl Choice {
 
 /// Try the nominal classifier on every candidate, then the k-means fallback.
 fn decode_frame_colors(
-    colors: &[[f32; 3]],
+    raw: &[u8],
+    width: usize,
     choices: &[Choice],
     frame_no: u64,
 ) -> Result<(usize, u32, Vec<u8>)> {
-    let nominal = classify_nominal(colors);
+    let mut sampled = Vec::with_capacity(choices.len());
+    for choice in choices {
+        let colors = sample_cell_colors(raw, width, &choice.lay);
+        let palette = palette_f32(choice.lay.mode);
+        sampled.push((colors, palette));
+    }
+
     for (ci, choice) in choices.iter().enumerate() {
+        let (colors, palette) = &sampled[ci];
+        let nominal = classify_nominal(colors, palette);
         if let Some((idx, chunk)) = choice.attempt_decode(&nominal) {
             return Ok((ci, idx, chunk));
         }
     }
-    if let Some(alt) = classify_adaptive(colors) {
-        for (ci, choice) in choices.iter().enumerate() {
+    for (ci, choice) in choices.iter().enumerate() {
+        let (colors, palette) = &sampled[ci];
+        if let Some(alt) = classify_adaptive(colors, palette) {
             if let Some((idx, chunk)) = choice.attempt_decode(&alt) {
                 return Ok((ci, idx, chunk));
             }
@@ -211,27 +239,28 @@ fn decode_stream(
         if !read_full(stdout, &mut raw).context("failed to read decoded frames from ffmpeg")? {
             break; // end of video (or a truncated final frame)
         }
-        let colors = sample_cell_colors(&raw, width, &choices[0].lay);
-
         let (idx, chunk) = match chosen {
             None => {
-                // First decodable frame: try all ECC candidates.
-                let (ci, idx, chunk) = decode_frame_colors(&colors, choices, frame_no)?;
+                // First decodable frame: try all mode/ECC candidates.
+                let (ci, idx, chunk) = decode_frame_colors(&raw, width, choices, frame_no)?;
                 chosen = Some(ci);
                 let lay = &choices[ci].lay;
                 eprintln!(
-                    "format:  {} x {} tiles of {}px, {} bytes/frame, ecc={}",
+                    "format:  {} x {} tiles of {}px ({} colors), {} bytes/frame, ecc={}, mode={}",
                     lay.cols,
                     lay.rows,
                     lay.cell,
+                    lay.mode.colors(),
                     lay.p,
-                    choices[ci].ecc.name()
+                    choices[ci].ecc.name(),
+                    lay.mode.name()
                 );
                 (idx, chunk)
             }
             Some(ci) => {
                 // Once chosen, only try that layout (fast path).
-                let (_, idx, chunk) = decode_frame_colors(&colors, &choices[ci..=ci], frame_no)?;
+                let (_, idx, chunk) =
+                    decode_frame_colors(&raw, width, &choices[ci..=ci], frame_no)?;
                 (idx, chunk)
             }
         };

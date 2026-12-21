@@ -2,7 +2,7 @@
 name = "f2v"
 version = "0.1.0"
 edition = "2021"
-description = "Store a file inside a video as a grid of 16x16 colored tiles, for YouTube."
+description = "Store a file inside a video as a grid of colored tiles, for YouTube."
 
 [dependencies]
 anyhow = "1"

@@ -1,12 +1,15 @@
-# f2v (Rust)
+# f2v
 
-Rust port of [`../f2v.py`](../f2v.py): store any file inside a video as a grid
-of **16 colors = 4 bits per tile**, protected by Reed-Solomon, per-frame CRC32,
-frame sequence numbers and a whole-file SHA-256, so YouTube's lossy re-encoding
-can be corrected.
+Store any file inside a video as a grid of colored tiles, protected by
+Reed-Solomon, per-frame CRC32, frame sequence numbers and a whole-file SHA-256,
+so YouTube's lossy re-encoding can be corrected.
 
-The intentional difference from the Python version is the tile size:
-**16x16 pixels** instead of 48x48.
+Two tile modes are available:
+
+- `--mode 16x16` (**default**): 16x16 tiles, 16 colors, 4 bits per tile.
+- `--mode 8x8`: 8x8 tiles, 4 colors (black, white, red, green), 2 bits per
+  tile — twice the payload per frame, at the cost of needing more video
+  bitrate.
 
 ## Build & run
 
@@ -15,18 +18,27 @@ cd f2v-rs
 cargo build --release
 cargo test
 
-# encode a file (defaults: 1920x1080, 30 fps, ecc=high, codec=vp9, bitrate=3M)
+# encode a file (defaults: 1920x1080, 30 fps, ecc=high, codec=vp9, bitrate=3M,
+# mode=16x16)
 ./target/release/f2v encode FILE out.webm
 
-# decode a video (ECC auto-detected)
+# dense mode: 8x8 tiles with 4 colors (2 bits/tile)
+./target/release/f2v encode FILE out-dense.webm --mode 8x8 --bitrate 1.5M
+
+# decode a video (tile mode and ECC are auto-detected)
 ./target/release/f2v decode out.webm FILE
+./target/release/f2v decode out.webm FILE --mode 8x8   # force a mode if needed
 ```
 
 Requires `ffmpeg` and `ffprobe` on `PATH`. Flags:
-`--width`, `--height`, `--fps`, `--ecc {low,medium,high,ultra}`,
-`--codec {vp9,av1,x264}`, `--bitrate` (vp9/av1 target, default `3M`),
-`--crf` (x264 only, default 14), `--force`, and `--ecc` on decode to force a
-level.
+`--width`, `--height`, `--fps`, `--mode {16x16,8x8}`,
+`--ecc {low,medium,high,ultra}`, `--codec {vp9,av1,x264}`, `--bitrate`
+(vp9/av1 target, default `3M`), `--crf` (x264 only, default 14), `--force`,
+and on decode `--ecc` / `--mode` to force a choice.
+
+For the `8x8` mode, VP9 encoding uses `-tune-content screen -cpu-used 0`,
+which keeps the source file small but is fairly slow. The default `16x16`
+mode keeps the original faster VP9 settings.
 
 Use a `.webm` output for `--codec vp9` and `.mp4` for `--codec av1` or
 `--codec x264`. The decoder handles all of them, and the ECC level is detected
@@ -34,8 +46,10 @@ automatically.
 
 ## Capacity
 
-At 1920x1080 with 16px tiles: 120 x 67 = 8040 tiles/frame, 4020 coded
-bytes/frame (16 Reed-Solomon blocks of 251-252 bytes).
+### Default: 16x16 tiles, 16 colors
+
+At 1920x1080: 120 x 67 = 8040 tiles/frame, 4020 coded bytes/frame (16
+Reed-Solomon blocks of 251-252 bytes).
 
 | ECC | Parity/block (correctable) | Payload/frame | At 30 fps | 1 GiB duration |
 |---|---:|---:|---:|---:|
@@ -47,10 +61,54 @@ bytes/frame (16 Reed-Solomon blocks of 251-252 bytes).
 At 1280x720: 80 x 45 = 3600 tiles/frame, 1800 coded bytes/frame; with `high`
 the payload is 1456 bytes/frame (42.7 KiB/s).
 
-Every frame has a different random-looking tile pattern, but each tile is a
-flat 16x16 block; the decoder averages the central 8x8 pixels.
+### Dense: 8x8 tiles, 4 colors (`--mode 8x8`)
 
-## Source video size and transcode robustness
+At 1920x1080: 240 x 135 = 32400 tiles/frame, 8100 coded bytes/frame (32
+Reed-Solomon blocks of 253-254 bytes).
+
+| ECC | Parity/block (correctable) | Payload/frame | At 30 fps | 1 GiB duration |
+|---|---:|---:|---:|---:|
+| low | 24 (12) | 7324 B | 214.6 KiB/s | ~81 min |
+| medium | 36 (18) | 6940 B | 203.3 KiB/s | ~86 min |
+| **high** (default) | 48 (24) | 6556 B | 192.1 KiB/s | ~91 min |
+| ultra | 72-74 (36-37) | 5780 B | 169.3 KiB/s | ~103 min |
+
+At 1280x720: 160 x 90 = 14400 tiles/frame, 3600 coded bytes/frame; with `high`
+the payload is 2902 bytes/frame (85.0 KiB/s).
+
+Every frame has a different random-looking tile pattern, and every tile is a
+flat block. In the default 16x16 mode the decoder averages the central 8x8
+pixels; in 8x8 mode it averages the central 6x6 pixels.
+
+## 8x8 / 4-color experiment results
+
+Measured on a 1 MiB random file at 1920x1080, 30 fps, ECC `high`:
+
+| Build / encoder | Output | Source decode |
+|---|---:|---|
+| 16x16 / 16 colors, VP9 3M (original defaults) | ~3.6 MiB | OK |
+| 16x16 / 16 colors, VP9 2M, screen tune + cpu-used 0 | 2.52 MiB | OK |
+| 8x8 / 4 colors, VP9 3M (generic settings) | 3.92 MiB | OK |
+| 8x8 / 4 colors, VP9 3M, screen tune + cpu-used 0 | 2.53 MiB | OK |
+| 8x8 / 4 colors, VP9 2M, screen tune + cpu-used 0 | 2.49 MiB | OK |
+| 8x8 / 4 colors, VP9 1.5M, screen tune + cpu-used 0 | 2.45 MiB | OK |
+| 8x8 / 4 colors, second-gen VP9 2M (screen tune) | 2.51 MiB | OK |
+
+Takeaways:
+
+- 4 colors at 8x8 is viable: it has **2x the payload per frame** of the 16x16
+  / 16-color build and survives VP9 at 1.5M with ECC `high`.
+- The encoder settings matter more than the tile layout: `-tune-content
+  screen` and `-cpu-used 0` shrink the output by roughly 30%, but are much
+  slower to encode.
+- Against an equally tuned 16x16 build it is only ~3% smaller, because the
+  4x denser grid needs roughly 2x the video bitrate.
+- `-cpu-used 0` is slow (~62 s for this 5.3 s clip); `-cpu-used 2` produced
+  3.2 MiB, about halfway between fast and best.
+
+## 16x16 baseline measurements
+
+The following measurements were taken with the original 16x16 / 16-color build.
 
 The encoder pipes raw RGB frames to ffmpeg, so only the ffmpeg codec arguments
 change between `x264`, `vp9`, and `av1`. Measured on a 1 MiB random file
@@ -97,24 +155,24 @@ H.264 stream.
 
 ## Source layout (for learning)
 
-| File | Responsibility | Python counterpart |
-|---|---|---|
-| `src/main.rs` | clap CLI, error printing, `human()` | `main()`, `human()` |
-| `src/palette.rs` | 16-color palette, sampling, nearest-color, k-means fallback | `PALETTE_*`, `sample_cell_colors`, `classify_*` |
-| `src/layout.rs` | `Ecc`, grid geometry, block sizes, stride permutation | `Layout`, `make_layout`, `_stride_for` |
-| `src/frame.rs` | nibble packing, YTF2 header, CRC, Reed-Solomon wrapper | `bytes_to_symbols`, `symbols_to_bytes`, `encode_frame_data`, `attempt_decode` |
-| `src/ffmpeg.rs` | tool check, ffprobe, decoder child process | `require_tools`, `probe_video`, `decoder_cmd` |
-| `src/encode.rs` | hash input, build header, render frames, pipe to ffmpeg | `cmd_encode`, `render_frame` |
-| `src/decode.rs` | frame loop, auto ECC, duplicate/missing frame handling, `.part` + SHA check | `cmd_decode`, `decode_stream` |
+| File | Responsibility |
+|---|---|
+| `src/main.rs` | clap CLI, error printing, `human()` |
+| `src/palette.rs` | 16- and 4-color palettes, sampling, nearest-color, k-means fallback |
+| `src/layout.rs` | tile modes, `Ecc`, grid geometry, block sizes, stride permutation |
+| `src/frame.rs` | 2/4-bit packing, YTF2 header, CRC, Reed-Solomon wrapper |
+| `src/ffmpeg.rs` | tool check, ffprobe, decoder child process |
+| `src/encode.rs` | hash input, build header, render frames, pipe to ffmpeg |
+| `src/decode.rs` | frame loop, auto mode/ECC detection, duplicate/missing frame handling, `.part` + SHA check |
 
-Notes on the port:
+Notes:
 
-- With 4 bits/tile, the Python bit-array packing is exactly nibble packing:
-  cell `2j` = high nibble of byte `j`, cell `2j+1` = low nibble.
-- `reed-solomon` 0.2.1 uses the same GF(256) parameters as `reedsolo`
-  (poly `0x11d`, roots `2^0..`), so codewords are byte-identical. A unit test
-  pins a SHA-256 of a known codeword.
+- In 16x16 mode (4 bits/tile), each byte holds two symbols: cell `2j` is the
+  high nibble and cell `2j+1` is the low nibble. In 8x8 mode (2 bits/tile),
+  four cells pack MSB-first into each byte.
+- `reed-solomon` uses GF(256) with polynomial `0x11d` and roots `2^0..`; a unit
+  test pins a SHA-256 of a known codeword.
 - Frames are written to `OUTPUT.part` and only renamed after the SHA-256
   matches; any error removes the partial file and kills ffmpeg.
-- Because the Rust build uses 16px tiles and `f2v.py` uses 48px tiles, videos
-  are not cross-compatible between the two implementations.
+- The two tile modes are not cross-compatible with each other; the decoder
+  auto-detects which mode was used unless `--mode` is given.

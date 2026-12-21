@@ -1,12 +1,14 @@
-//! f2v - store a file inside a video as a grid of 16 colors, for YouTube.
+//! f2v - store a file inside a video as a grid of colored tiles, for YouTube.
 //!
-//! Each 16x16 pixel tile carries one of 16 colors = 4 bits per tile (a base-16
-//! symbol).  The data is protected with Reed-Solomon error correction, a CRC
-//! per frame, a frame sequence number and a SHA-256 of the whole file, so lossy
-//! re-encoding by YouTube can be corrected.
+//! Two tile modes are supported:
+//! - `16x16` (default): 16x16 pixel tiles, 16 colors, 4 bits per tile.
+//! - `8x8`: 8x8 pixel tiles, 4 colors, 2 bits per tile.
 //!
-//! This is a Rust port of `f2v.py`.  The only intentional difference is the
-//! tile size: 16x16 pixels instead of 48x48.
+//! The data is protected with Reed-Solomon error correction, a CRC per frame, a
+//! frame sequence number and a SHA-256 of the whole file, so lossy re-encoding
+//! by YouTube can be corrected.
+//!
+//! This is a Rust port of `f2v.py`.  The default tile size is 16x16 pixels.
 //!
 //! Usage:
 //!     f2v encode FILE OUT.mp4
@@ -24,7 +26,7 @@ use clap::{Parser, Subcommand};
 #[derive(Parser)]
 #[command(
     version,
-    about = "Store a file inside a video as a grid of 16 colors, for YouTube."
+    about = "Store a file inside a video as a grid of colored tiles, for YouTube."
 )]
 struct Cli {
     #[command(subcommand)]
